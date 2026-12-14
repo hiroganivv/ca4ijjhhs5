@@ -1,0 +1,206 @@
+name: torbox
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Keep the session alive for N minutes (1-350)"
+        required: false
+        default: "60"
+      mode:
+        description: "Initial egress mode"
+        required: false
+        default: "tor"
+        type: choice
+        options: [tor, direct]
+  push:
+    branches: [test]
+
+permissions:
+  contents: read
+  actions: write
+  deployments: write
+
+concurrency:
+  group: torbox
+  cancel-in-progress: true
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t torbox:ci .
+
+      - name: Start container
+        run: |
+          set -euo pipefail
+          PASS='${{ secrets.NOVNC_PASSWORD }}'
+          if [ -z "$PASS" ]; then
+            PASS="$(openssl rand -hex 8)"
+          fi
+          AUTHVAL="vnc:$PASS"
+          if [ '${{ vars.NOVNC_AUTH }}' = "off" ]; then
+            AUTHVAL=""
+            echo "basic auth disabled (relying on Cloudflare Access)"
+          fi
+          echo "NOVNC_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "NOVNC_AUTHVAL=$AUTHVAL" >> "$GITHUB_ENV"
+          MODE='${{ github.event.inputs.mode }}'
+          if [ -z "$MODE" ]; then MODE=tor; fi
+          docker run -d --name torbox \
+            --cap-add=NET_ADMIN --cap-add=NET_RAW \
+            --shm-size=1g \
+            -p 6080:6080 \
+            -e "NOVNC_AUTH=$AUTHVAL" \
+            -e "INITIAL_MODE=$MODE" \
+            torbox:ci
+
+      - name: Probe
+        if: always()
+        run: |
+          set +e
+          sleep 60
+          echo "=== ps ==="; docker ps -a
+          echo "=== container log ==="; docker logs --tail 60 torbox 2>&1
+          echo "=== tor.log ==="; timeout 10 docker exec torbox tail -n 6 /tmp/tor.log 2>&1
+          echo "=== x11vnc.log ==="; timeout 10 docker exec torbox tail -n 10 /tmp/x11vnc.log 2>&1
+          echo "=== listeners ==="; timeout 10 docker exec torbox ss -lntup 2>&1
+          echo "=== iptables nat ==="; timeout 10 docker exec torbox iptables -t nat -S OUTPUT 2>&1
+          echo "=== iptables filter ==="; timeout 10 docker exec torbox iptables -S OUTPUT 2>&1
+          echo "=== host->6080 ==="; timeout 8 curl -sS -m 5 -o /dev/null -w 'code=%{http_code}\n' http://127.0.0.1:6080/vnc.html 2>&1
+          echo "=== socks egress ==="; timeout 40 docker exec torbox curl -sS -m 30 --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip 2>&1
+          echo "=== relay egress ==="; timeout 50 docker exec torbox curl -sS -m 40 --proxy http://127.0.0.1:8118 https://check.torproject.org/api/ip 2>&1
+          echo "=== relay.log ==="; timeout 10 docker exec torbox cat /tmp/relay.log 2>&1
+          echo "=== privoxy-tor.log ==="; timeout 10 docker exec torbox tail -n 8 /tmp/privoxy-tor.log 2>&1
+          echo "=== privoxy-direct.log ==="; timeout 10 docker exec torbox tail -n 8 /tmp/privoxy-direct.log 2>&1
+
+      - name: Gate
+        if: always()
+        run: |
+          set +e
+          S="$(timeout 50 docker exec torbox curl -sS -m 40 --proxy http://127.0.0.1:8118 https://check.torproject.org/api/ip 2>&1)"
+          echo "via relay: $S"
+          if echo "$S" | grep -q '"IsTor":true'; then
+            echo "tor egress ok"
+          else
+            echo "::error::relay is not exiting through tor"
+            timeout 10 docker exec torbox cat /tmp/relay.log 2>&1
+            timeout 10 docker exec torbox tail -n 20 /tmp/privoxy-tor.log 2>&1
+            exit 1
+          fi
+
+      - name: Toggle self-test
+        if: always()
+        run: |
+          set +e
+          get() { timeout 50 docker exec torbox curl -sS -m 40 --proxy http://127.0.0.1:8118 https://check.torproject.org/api/ip 2>&1; }
+          echo "--- status before ---"; timeout 10 docker exec torbox curl -sS -m 5 http://127.0.0.1:8081/status 2>&1
+          echo "--- flip to direct ---"; timeout 10 docker exec torbox curl -sS -m 5 http://127.0.0.1:8081/toggle 2>&1
+          sleep 2
+          D="$(get)"; echo "direct egress: $D"
+          echo "--- flip back to tor ---"; timeout 10 docker exec torbox curl -sS -m 5 http://127.0.0.1:8081/toggle 2>&1
+          sleep 2
+          T="$(get)"; echo "tor egress again: $T"
+          echo "--- status after ---"; timeout 10 docker exec torbox curl -sS -m 5 http://127.0.0.1:8081/status 2>&1
+          if echo "$D" | grep -q '"IsTor":false' && echo "$T" | grep -q '"IsTor":true'; then
+            echo "toggle works: tor -> direct -> tor"
+          else
+            echo "::error::toggle did not change the egress path"
+            exit 1
+          fi
+
+      - name: Open Cloudflare tunnel
+        run: |
+          set -uo pipefail
+          curl -fsSL -m 60 -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+
+          TOKEN='${{ secrets.CF_TUNNEL_TOKEN }}'
+          HOST='${{ vars.CF_HOSTNAME }}'
+          URL=""
+
+          if [ -n "$TOKEN" ] && [ -n "$HOST" ]; then
+            echo "mode: named tunnel -> $HOST"
+            setsid cloudflared tunnel --no-autoupdate run --token "$TOKEN" \
+              > /tmp/cf.log 2>&1 < /dev/null &
+            for i in $(seq 1 30); do
+              if grep -q 'Registered tunnel connection' /tmp/cf.log; then break; fi
+              sleep 2
+            done
+            if ! grep -q 'Registered tunnel connection' /tmp/cf.log; then
+              echo "::error::named tunnel did not register (check token / tunnel status)"
+              cat /tmp/cf.log
+              exit 1
+            fi
+            URL="https://${HOST}"
+          else
+            echo "mode: quick tunnel (set CF_TUNNEL_TOKEN + CF_HOSTNAME for your own domain)"
+            for attempt in 1 2 3 4 5 6 7 8; do
+              echo "quick tunnel attempt ${attempt}"
+              : > /tmp/cf.log
+              setsid cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 \
+                > /tmp/cf.log 2>&1 < /dev/null &
+              for i in $(seq 1 15); do
+                URL="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)"
+                if [ -n "$URL" ]; then break; fi
+                if grep -q 'status 429' /tmp/cf.log; then break; fi
+                sleep 2
+              done
+              if [ -n "$URL" ]; then break; fi
+              pkill -f 'cloudflared tunnel' || true
+              sleep 30
+            done
+          fi
+
+          if [ -z "$URL" ]; then
+            echo "::error::tunnel did not come up (cloudflare may be rate limiting quick tunnels)"
+            cat /tmp/cf.log
+            exit 1
+          fi
+
+          echo "URL=$URL" >> "$GITHUB_ENV"
+          {
+            echo "## torbox ready"
+            echo ""
+            echo "open: $URL/vnc.html?autoconnect=true&resize=scale"
+            echo ""
+            if [ -n "$NOVNC_AUTHVAL" ]; then
+              echo "user: \`vnc\`  pass: \`$NOVNC_PASS\`"
+            else
+              echo "basic auth: disabled (Cloudflare Access is expected in front)"
+            fi
+            echo ""
+            echo "tor switch: inside the browser open \`http://127.0.0.1:8081/\` (first tab), or bookmark it"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          printf '{"ref":"%s","environment":"torbox","description":"%s","auto_merge":false,"required_contexts":[]}' \
+            "$GITHUB_REF_NAME" "$URL|$NOVNC_PASS" > /tmp/dep.json
+          gh api "repos/${GITHUB_REPOSITORY}/deployments" -X POST --input /tmp/dep.json --jq '"deployment=" + (.id|tostring)' || true
+
+      - name: Verify public URL
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 20); do
+            CODE="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$URL/vnc.html" 2>/dev/null || true)"
+            echo "attempt $i -> $CODE"
+            case "$CODE" in
+              200|401|302|403) echo "public URL is reachable through cloudflare"; exit 0 ;;
+            esac
+            sleep 5
+          done
+          echo "::error::public URL not reachable - check the tunnel public hostname points to http://localhost:6080"
+          exit 1
+
+      - name: Keep alive
+        run: |
+          MIN='${{ github.event.inputs.minutes }}'
+          if [ -z "$MIN" ]; then MIN=60; fi
+          echo "session stays up for ${MIN} minutes"
+          sleep $((MIN * 60))
